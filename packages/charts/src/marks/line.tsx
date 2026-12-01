@@ -19,6 +19,7 @@ import {
 import type {SeriesDef, ResolvedPoint} from '../types';
 import {seriesFill} from '../markColor';
 import {xPixel} from '../utils';
+import {registerOwnerKind} from './seriesLink';
 
 const CURVES = {
   linear: curveLinear,
@@ -120,5 +121,6 @@ export function line(dataKey: string, options: LineOptions = {}): SeriesDef {
     },
   };
 
+  registerOwnerKind(seriesDef, 'line');
   return seriesDef;
 }

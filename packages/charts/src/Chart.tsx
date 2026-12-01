@@ -6,7 +6,8 @@
  * @output Root chart — coordinates layout, rendering, and events
  * @position Top-level; delegates everything to series configs and interaction slots
  *
- * The chart root has ZERO knowledge of mark types. It:
+ * The chart root delegates drawing to each series. It knows only which marks
+ * are utility marks and which bands name a line. It:
  *   1. Runs the layout engine (scales + stacking + grouping)
  *   2. Calls each series' resolve() and render() methods
  *   3. Provides a single event layer for interaction children
@@ -41,7 +42,7 @@ import {
   useTranslator,
   type BaseProps,
 } from '@astryxdesign/core';
-import {useMergedRefs} from '@astryxdesign/core/hooks';
+import {useDevWarning, useMergedRefs} from '@astryxdesign/core/hooks';
 import {mergeProps} from '@astryxdesign/core/utils';
 import {spacingVars} from '@astryxdesign/core/theme/tokens.stylex';
 import * as stylex from '@stylexjs/stylex';
@@ -51,6 +52,7 @@ import {ChartTooltip, type ChartTooltipProps} from './ChartTooltip';
 import {useChartColors} from './useChartColors';
 import {formatList} from './formatters';
 import {isUtilityMarkType} from './types';
+import {resolveBandLinks, withLinkedBandColor} from './marks/band';
 import {resolveValueText} from './valueText';
 
 export interface ChartProps extends BaseProps<HTMLDivElement> {
@@ -217,6 +219,12 @@ export function Chart({
   for (let i = 0; i < needsColor.length; i++) {
     needsColor[i]._resolvedColor = palette[i % palette.length];
   }
+  const bandLinks = resolveBandLinks(series);
+  useDevWarning(
+    'Chart',
+    'A band names a series that is not a line() definition in this chart, so it paints with the fallback color. Pass the same line() definition in series.',
+    bandLinks.hasUnlinked,
+  );
 
   // ─── Layout pass ──────────────────────────────────────────────────────
   const layout = useMemo(
@@ -435,7 +443,17 @@ export function Chart({
               if (!resolved) {
                 return null;
               }
-              return <g key={s._uid}>{s.render(resolved, seriesCtx)}</g>;
+              const linkedColor = bandLinks.colors.get(s);
+              return (
+                <g key={s._uid}>
+                  {s.render(
+                    resolved,
+                    linkedColor == null
+                      ? seriesCtx
+                      : withLinkedBandColor(seriesCtx, linkedColor),
+                  )}
+                </g>
+              );
             })}
           </g>
 
