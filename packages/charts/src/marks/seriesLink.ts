@@ -15,7 +15,7 @@
 import type {SeriesDef} from '../types';
 
 /** The factories whose definitions can own a linked utility mark. */
-export type OwnerKind = 'line';
+export type OwnerKind = 'line' | 'bar';
 
 const ownerKinds = new WeakMap<SeriesDef, OwnerKind>();
 const owners = new WeakMap<SeriesDef, SeriesDef>();

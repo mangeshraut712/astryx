@@ -42,6 +42,11 @@ export const docs = {
           "When a band shows the range of one line, pass that line's definition as the band's `series`, such as `band({series: forecast, upper: 'hi', lower: 'lo'})`, and put the same definition in the chart's series. The band then keeps the line's color, also when the line takes a palette color.",
       },
       {
+        guidance: true,
+        description:
+          "When error bars show the interval of one bar series, pass that bar's definition as the error bar's `series`, such as `errorBar({series: control, high: 'hi', low: 'lo'})`. Each whisker then sits on its own bar, also when bars are grouped or stacked side by side.",
+      },
+      {
         guidance: false,
         description:
           'Use color as the only way to distinguish series or communicate status. Pair color with labels, mark shapes, direct annotations, or another visible cue.',

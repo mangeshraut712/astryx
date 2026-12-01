@@ -13,6 +13,7 @@
 import type {SeriesDef, ResolvedPoint, ColorAccessor} from '../types';
 import type {ScaleBand} from 'd3-scale';
 import {pointFill} from '../markColor';
+import {registerOwnerKind} from './seriesLink';
 
 export type {ColorAccessor};
 
@@ -206,5 +207,6 @@ export function bar(dataKey: string, options: BarOptions = {}): SeriesDef {
     },
   };
 
+  registerOwnerKind(seriesDef, 'bar');
   return seriesDef;
 }

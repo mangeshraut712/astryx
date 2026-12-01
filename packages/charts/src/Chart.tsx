@@ -7,7 +7,7 @@
  * @position Top-level; delegates everything to series configs and interaction slots
  *
  * The chart root delegates drawing to each series. It knows only which marks
- * are utility marks and which bands name a line. It:
+ * are utility marks, and which bands and error bars name another series. It:
  *   1. Runs the layout engine (scales + stacking + grouping)
  *   2. Calls each series' resolve() and render() methods
  *   3. Provides a single event layer for interaction children
@@ -53,6 +53,7 @@ import {useChartColors} from './useChartColors';
 import {formatList} from './formatters';
 import {isUtilityMarkType} from './types';
 import {resolveBandLinks, withLinkedBandColor} from './marks/band';
+import {resolveErrorBarLinks} from './marks/errorBar';
 import {resolveValueText} from './valueText';
 
 export interface ChartProps extends BaseProps<HTMLDivElement> {
@@ -240,6 +241,18 @@ export function Chart({
         xDomain,
       }),
     [data, xKey, series, innerWidth, innerHeight, yBaseline, yDomain, xDomain],
+  );
+
+  // Paint only: the pointer search and the chart context keep layout.resolved.
+  const errorBarLinks = useMemo(
+    () => resolveErrorBarLinks(series, layout.resolved),
+    [series, layout.resolved],
+  );
+  const paintedPoints = errorBarLinks.resolved;
+  useDevWarning(
+    'Chart',
+    'An error bar names a series that is not a bar() definition in this chart, so it draws at its own x. Pass the same bar() definition in series.',
+    errorBarLinks.hasUnlinked,
   );
 
   const seriesCtx = useMemo(
@@ -439,7 +452,7 @@ export function Chart({
               curve overshoot (monotone/natural) can't escape into the margins. */}
           <g clipPath={`url(#${clipId})`}>
             {series.map(s => {
-              const resolved = s._uid ? layout.resolved.get(s._uid) : undefined;
+              const resolved = s._uid ? paintedPoints.get(s._uid) : undefined;
               if (!resolved) {
                 return null;
               }
