@@ -211,6 +211,44 @@ export const docs = {
   ],
   examples: [
     {
+      label: 'Suggest complete filters from a typed value',
+      code: `// isValueOnlyMatchAllowed: typing "fiction" with no field label offers
+// "Genre is Fiction", and typing "jane" asks the owner source and offers
+// "Owner is Jane Doe". A field shows at most three such rows, then a
+// "More Genre matching 'fiction'" row that opens Genre's editor. An editor
+// that searches, such as the owner's, opens on the typed text.
+const config = {
+  name: 'Books',
+  fields: [
+    {
+      key: 'genre',
+      label: 'Genre',
+      operators: [
+        {
+          key: 'is',
+          label: 'is',
+          value: {type: 'enum', values: genres},
+          isValueOnlyMatchAllowed: true,
+        },
+      ],
+    },
+    {
+      key: 'owner',
+      label: 'Owner',
+      operators: [
+        {
+          key: 'is_any_of',
+          label: 'is any of',
+          value: {type: 'entity_list', searchSource: peopleSource},
+          isValueOnlyMatchAllowed: true,
+        },
+      ],
+    },
+  ],
+};
+<PowerSearch config={config} filters={filters} onChange={setFilters} />`,
+    },
+    {
       label: 'Keep the popover on every device',
       code: `const [filters, setFilters] = useState([]);
 <PowerSearch
