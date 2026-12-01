@@ -35,6 +35,7 @@ import React, {
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {BaseTypeaheadFocusContext} from './BaseTypeaheadFocusContext';
+import {OpeningQueryContext} from './OpeningQueryContext';
 import {useBusyIndicatorLane} from './busyIndicatorLane';
 import {useTrailingKeyDown} from './trailingKeyDown';
 import {
@@ -80,6 +81,7 @@ import type {SearchContext, SearchableItem, SearchSource} from './types';
 import {themeProps} from '../utils/themeProps';
 
 import {useMergedRefs} from '../hooks/useMergedRefs';
+import {useCommittedRef} from '../hooks/useCommittedRef';
 import {FOCUSABLE_SELECTOR} from '../hooks/focusableSelector';
 import {useBusyAnnouncement} from '../hooks/useBusyAnnouncement';
 import {layerViewportInset} from '../Layer/layerViewportInset.stylex';
@@ -687,7 +689,14 @@ export const BaseTypeahead = function BaseTypeahead<T extends SearchableItem>({
   // live region, so highlight/result changes were previously silent.
   const announce = useAnnounce();
 
-  const [query, setQuery] = useState('');
+  // A Core owner can mount the input holding text, as if typed. It is read
+  // once: a later change waits for the next mount. A field that mounts with a
+  // selected value (Typeahead's token) reads none.
+  const openingQueryFromContext = use(OpeningQueryContext)?.query ?? '';
+  const [openingQuery] = useState(() =>
+    value == null ? openingQueryFromContext : '',
+  );
+  const [query, setQuery] = useState(openingQuery);
   const [results, setResults] = useState<T[]>([]);
 
   // `action` is declared on `SearchableItem` for the grid-adopting hosts;
@@ -900,7 +909,7 @@ export const BaseTypeahead = function BaseTypeahead<T extends SearchableItem>({
   // reopening does not search again.
   const dismissedRef = useRef(false);
   // The query as typed, readable from a search's continuation.
-  const queryRef = useRef('');
+  const queryRef = useRef(openingQuery);
   // The search still awaiting its answer, if any.
   const searchInFlightRef = useRef<{gen: number; query: string} | null>(null);
   // The result count of an answer kept while the popup was dismissed, for the
@@ -2281,6 +2290,60 @@ export const BaseTypeahead = function BaseTypeahead<T extends SearchableItem>({
   const selectedKey =
     value == null ? null : getKey(value.id, () => results.indexOf(value));
 
+  const openingSearchDoneRef = useRef(false);
+  // Read when the debounce ends, so a source or threshold that changed
+  // meanwhile is the one that applies.
+  const performSearchRef = useCommittedRef(performSearch);
+  const minQueryLengthRef = useCommittedRef(minQueryLength);
+  // Synchronizes the input's caret and the search source with the opening
+  // query at mount. The text counts as typed: the caret goes to its end, and
+  // its search waits for the threshold and the debounce like a keystroke's.
+  // The list opens only with focus. A search due while the input is
+  // unfocused is left for the next open, which runs it at once, as after a
+  // dismissal. The ref keeps StrictMode's replay from searching twice.
+  useEffect(() => {
+    const input = inputRef.current;
+    if (openingQuery === '' || input == null) {
+      return;
+    }
+    input.setSelectionRange(openingQuery.length, openingQuery.length);
+    if (openingSearchDoneRef.current) {
+      return;
+    }
+    const run = () => {
+      searchTimeoutRef.current = null;
+      openingSearchDoneRef.current = true;
+      if (
+        queryRef.current !== openingQuery ||
+        isDisabledRef.current ||
+        isBelowMinQueryLength(openingQuery, minQueryLengthRef.current)
+      ) {
+        return;
+      }
+      const root = input.getRootNode() as Document | ShadowRoot;
+      if (root.activeElement === input) {
+        void performSearchRef.current(openingQuery);
+      } else {
+        droppedQueryRef.current = openingQuery;
+      }
+    };
+    // The debounce of the mount render, as a keystroke takes the debounce of
+    // the render it happens in.
+    if (debounceMs <= 0) {
+      run();
+      return;
+    }
+    const timer = setTimeout(run, debounceMs);
+    searchTimeoutRef.current = timer;
+    return () => {
+      clearTimeout(timer);
+      if (searchTimeoutRef.current === timer) {
+        searchTimeoutRef.current = null;
+      }
+    };
+    // eslint-disable-next-line @eslint-react/exhaustive-deps -- the opening query is read once, at mount; the rest is read through refs when the debounce ends
+  }, []);
+
   // Unmount: clear the pending debounce and cancel in-flight work, and stop
   // announcing for a field that is gone (spec:AST-092 FR4). A flag rather than
   // a generation bump, so StrictMode's simulated unmount keeps a search or
@@ -2503,10 +2566,10 @@ export const BaseTypeahead = function BaseTypeahead<T extends SearchableItem>({
         </span>
       )}
       {popover.render(
-        // The committed values belong to this field. A field rendered in its
-        // menu has its own values, so it does not read them.
+        // The committed values and the opening query belong to this field. A
+        // field rendered in its menu has its own, so it does not read them.
         <CommittedChoicesKeyContext value={undefined}>
-          {menuContent}
+          <OpeningQueryContext value={null}>{menuContent}</OpeningQueryContext>
         </CommittedChoicesKeyContext>,
         {
           placement: 'below',

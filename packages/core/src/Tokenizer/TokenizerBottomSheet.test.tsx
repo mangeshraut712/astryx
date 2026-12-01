@@ -31,6 +31,7 @@ import {
   createRef,
   startTransition,
   use,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -46,6 +47,10 @@ import {__resetDevWarnings} from '../utils/devWarning';
 import {colorVars, sizeVars, spacingVars} from '../theme/tokens.stylex';
 import {inputWrapperStyles} from '../Field/inputStyles.stylex';
 import type {SearchSource, SearchableItem} from '../Typeahead/types';
+import {
+  OpeningQueryContext,
+  type OpeningQuery,
+} from '../Typeahead/OpeningQueryContext';
 
 import {COMPACT_TOUCH_PRESENTATION_QUERY as COMPACT_TOUCH_QUERY} from '../hooks/useAdaptivePresentation';
 import {BottomSheet} from '../BottomSheet/BottomSheet';
@@ -3646,5 +3651,252 @@ describe('Tokenizer sheet presentation: search cancellation', () => {
     fireEvent.click(screen.getByRole('button', {name: 'Save'}));
     unmount();
     expect(cancel).not.toHaveBeenCalled();
+  });
+});
+
+describe('Tokenizer sheet opening query (FR31)', () => {
+  const ignore = () => {};
+  function makeSource() {
+    const search = vi.fn((query: string) =>
+      ITEMS.filter(item =>
+        item.label.toLowerCase().includes(query.toLowerCase()),
+      ),
+    );
+    const bootstrap = vi.fn(() => ITEMS);
+    const spySource: SearchSource<SearchableItem> = {search, bootstrap};
+    return {search, bootstrap, spySource};
+  }
+  function OpenedField({
+    opening,
+    searchSource,
+    onChange = ignore,
+    presentation = 'bottom-sheet',
+    isDisabled,
+  }: {
+    opening: OpeningQuery;
+    searchSource: SearchSource<SearchableItem>;
+    onChange?: (items: SearchableItem[]) => void;
+    presentation?: Presentation;
+    isDisabled?: boolean;
+  }) {
+    const [value, setValue] = useState<SearchableItem[]>([]);
+    return (
+      <OpeningQueryContext value={opening}>
+        <Tokenizer
+          label="Tags"
+          searchSource={searchSource}
+          value={value}
+          onChange={items => {
+            setValue(items);
+            onChange(items);
+          }}
+          debounceMs={0}
+          presentation={presentation}
+          isDisabled={isDisabled}
+        />
+      </OpeningQueryContext>
+    );
+  }
+  function Owner({
+    searchSource,
+    onClose = ignore,
+    onChange,
+    isDisabled,
+  }: {
+    searchSource: SearchSource<SearchableItem>;
+    onClose?: () => void;
+    onChange?: (items: SearchableItem[]) => void;
+    isDisabled?: boolean;
+  }) {
+    const [isMounted, setIsMounted] = useState(true);
+    const returnRef = useRef<HTMLButtonElement>(null);
+    const [opening] = useState<OpeningQuery>(() => ({
+      query: 'en',
+      sheet: {
+        finalFocusRef: returnRef,
+        onClose: () => {
+          onClose();
+          setIsMounted(false);
+        },
+      },
+    }));
+    return (
+      <>
+        <button ref={returnRef} type="button">
+          Search filters
+        </button>
+        {isMounted && (
+          <OpenedField
+            opening={opening}
+            searchSource={searchSource}
+            onChange={onChange}
+            isDisabled={isDisabled}
+          />
+        )}
+      </>
+    );
+  }
+  const returnTarget = () =>
+    screen.getByRole('button', {name: 'Search filters'});
+  // Ends the closing sheet's exit, as the panel's transform transition does.
+  const endExit = () =>
+    fireEvent.transitionEnd(document.querySelector('.astryx-bottom-sheet')!, {
+      propertyName: 'transform',
+    });
+
+  it("starts the sheet's first open with the opening query and focus on the panel; a close clears it", async () => {
+    const {search, bootstrap, spySource} = makeSource();
+    render(<OpenedField opening={{query: 'en'}} searchSource={spySource} />);
+    fireEvent.click(openTrigger());
+    const dialog = await screen.findByRole('dialog', {name: 'Tags'});
+    const searchField = screen.getByLabelText('Search Tags');
+    expect(searchField).toHaveValue('en');
+    await screen.findByRole('checkbox', {name: 'Energizer'});
+    expect(search).toHaveBeenLastCalledWith('en');
+    expect(bootstrap).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole('checkbox', {name: 'Design'}),
+    ).not.toBeInTheDocument();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(searchField).not.toHaveFocus();
+
+    fireEvent.keyDown(dialog, {key: 'Escape'});
+    await waitFor(() =>
+      expect(openTrigger()).toHaveAttribute('aria-expanded', 'false'),
+    );
+    endExit();
+    await waitFor(() => expect(openTrigger()).toHaveFocus());
+    fireEvent.click(openTrigger());
+    expect(await screen.findByLabelText('Search Tags')).toHaveValue('');
+    await screen.findByRole('checkbox', {name: 'Design'});
+    expect(bootstrap).toHaveBeenCalled();
+  });
+
+  it('opens the sheet at mount with no trigger, searching the opening query, and hands focus to the owner after it closes', async () => {
+    const {search, spySource} = makeSource();
+    const onClose = vi.fn();
+    render(<Owner searchSource={spySource} onClose={onClose} />);
+    const dialog = await screen.findByRole('dialog', {name: 'Tags'});
+    expect(document.querySelector('[aria-haspopup="dialog"]')).toBeNull();
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Search Tags')).toHaveValue('en');
+    await screen.findByRole('checkbox', {name: 'Energizer'});
+    expect(search).toHaveBeenLastCalledWith('en');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(dialog, {key: 'Escape'});
+    expect(onClose).not.toHaveBeenCalled();
+    endExit();
+    await waitFor(() => expect(returnTarget()).toHaveFocus());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole('dialog', {name: 'Tags', hidden: true}),
+    ).not.toBeInTheDocument();
+  });
+
+  it('tells the owner at once when a field disabled at mount is asked to open its sheet', () => {
+    const {spySource} = makeSource();
+    const onClose = vi.fn();
+    render(<Owner searchSource={spySource} onClose={onClose} isDisabled />);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole('dialog', {name: 'Tags', hidden: true}),
+    ).not.toBeInTheDocument();
+  });
+
+  describe('across an adaptive swap before first use', () => {
+    let compact = false;
+    const listeners = new Set<() => void>();
+    const swap = (next: boolean) => {
+      compact = next;
+      act(() => {
+        for (const cb of listeners) {
+          cb();
+        }
+      });
+    };
+    beforeEach(() => {
+      listeners.clear();
+      vi.stubGlobal(
+        'matchMedia',
+        vi.fn().mockImplementation((query: string) => ({
+          get matches() {
+            return query === COMPACT_TOUCH_QUERY ? compact : false;
+          },
+          media: query,
+          onchange: null,
+          addEventListener: (_: string, cb: () => void) => listeners.add(cb),
+          removeEventListener: (_: string, cb: () => void) =>
+            listeners.delete(cb),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      );
+    });
+
+    it('searches the opening query on the first sheet open of a field that mounted inline', async () => {
+      compact = false;
+      const {search, bootstrap, spySource} = makeSource();
+      render(
+        <OpenedField
+          opening={{query: 'en'}}
+          searchSource={spySource}
+          presentation="adaptive"
+        />,
+      );
+      expect(screen.getByRole('combobox')).toHaveValue('en');
+      swap(true);
+      fireEvent.click(openTrigger());
+      expect(await screen.findByLabelText('Search Tags')).toHaveValue('en');
+      await screen.findByRole('checkbox', {name: 'Energizer'});
+      expect(search).toHaveBeenLastCalledWith('en');
+      expect(bootstrap).not.toHaveBeenCalled();
+    });
+
+    it('mounts the inline input holding the opening query for a field that mounted as the sheet', () => {
+      compact = true;
+      const {spySource} = makeSource();
+      render(
+        <OpenedField
+          opening={{query: 'en'}}
+          searchSource={spySource}
+          presentation="adaptive"
+        />,
+      );
+      expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+      swap(false);
+      expect(screen.getByRole('combobox')).toHaveValue('en');
+    });
+
+    it('mounts the inline input empty once the sheet has opened', async () => {
+      compact = true;
+      const {spySource} = makeSource();
+      render(
+        <OpenedField
+          opening={{query: 'en'}}
+          searchSource={spySource}
+          presentation="adaptive"
+        />,
+      );
+      fireEvent.click(openTrigger());
+      const input = await screen.findByLabelText('Search Tags');
+      expect(input).toHaveValue('en');
+      fireEvent.keyDown(input, {key: 'Escape'});
+      endExit();
+      swap(false);
+      expect(screen.getByRole('combobox')).toHaveValue('');
+    });
+  });
+
+  it('commits the items saved from a sheet opened at mount', async () => {
+    const {spySource} = makeSource();
+    const onChange = vi.fn();
+    render(<Owner searchSource={spySource} onChange={onChange} />);
+    fireEvent.click(await screen.findByRole('checkbox', {name: 'Energizer'}));
+    fireEvent.click(screen.getByRole('button', {name: 'Save'}));
+    expect(onChange).toHaveBeenCalledWith([ITEMS[3]]);
+    endExit();
+    await waitFor(() => expect(returnTarget()).toHaveFocus());
   });
 });

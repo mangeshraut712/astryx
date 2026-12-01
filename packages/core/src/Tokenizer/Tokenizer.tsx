@@ -44,6 +44,8 @@ import React, {
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {BaseTypeaheadFocusContext} from '../Typeahead/BaseTypeaheadFocusContext';
+import {OpeningQueryContext} from '../Typeahead/OpeningQueryContext';
+import {subscribeInput} from '../utils/inputStream';
 import {
   BusyIndicatorLaneProvider,
   createBusyIndicatorLane,
@@ -1164,14 +1166,22 @@ export function Tokenizer<T extends SearchableItem>({
   // open sheet keeps its presentation until it closes. A resolution change
   // during a task does not replace the open surface.
   const resolvedPresentation = useAdaptivePresentation(presentation);
-  const [isSheetOpen, setIsSheetOpen] = useState(false);
+  // The opening query, read once at mount. A Tokenizer that it opens at mount
+  // is only its sheet: no field, no trigger, and its owner unmounts it after
+  // the sheet closes.
+  const openingQueryFromContext = use(OpeningQueryContext);
+  const [openingQuery] = useState(openingQueryFromContext);
+  const sheetOpenedAtMount = openingQuery?.sheet ?? null;
+  const [isSheetOpen, setIsSheetOpen] = useState(
+    sheetOpenedAtMount != null && !isDisabled,
+  );
   // Latched for the sheet's lifetime: a sheet stays presented after it closes
   // until BottomSheet has run its exit and handed focus back to the trigger.
   // Without the latch, `adaptive` resolving to `popover` mid-session (a phone
   // turned to landscape) would unmount the sheet and the trigger it returns
   // focus to in the same render, dropping focus to the page body
   // (`component:Tokenizer` FR16).
-  const [isSheetPresented, setIsSheetPresented] = useState(false);
+  const [isSheetPresented, setIsSheetPresented] = useState(isSheetOpen);
   const isSheetPresentation =
     isSheetOpen || isSheetPresented || resolvedPresentation === 'bottom-sheet';
   // Preload the sheet's chunk while the sheet presentation is active, so the
@@ -1186,8 +1196,14 @@ export function Tokenizer<T extends SearchableItem>({
   // from a press until its exit completes, and a close the field forces
   // keeps the query (FR18). The ref follows every report; the press
   // snapshots it into the state the next presentation starts from.
-  const sheetQueryRef = useRef('');
-  const [sheetInitialQuery, setSheetInitialQuery] = useState('');
+  const sheetQueryRef = useRef(openingQuery?.query ?? '');
+  // The first open after mount starts with the opening query, in whichever
+  // presentation the field mounted. A close the person makes clears it.
+  const [sheetInitialQuery, setSheetInitialQuery] = useState(
+    openingQuery?.query ?? '',
+  );
+  // An inline input holds the opening query until the sheet first opens.
+  const [inlineOpeningQuery, setInlineOpeningQuery] = useState(openingQuery);
   const handleSheetQueryChange = useCallback(
     (query: string) => {
       sheetQueryRef.current = query;
@@ -1329,6 +1345,42 @@ export function Tokenizer<T extends SearchableItem>({
     );
     // eslint-disable-next-line @eslint-react/exhaustive-deps -- keyed by the joined names
   }, [inertSheetPropsKey]);
+  // A sheet opened at mount has no trigger to take focus back. BottomSheet
+  // moves focus to the owner's element once the closed sheet's exit has
+  // completed. This Effect listens to the window's input stream for that
+  // focus, the first after the close, and then tells the owner that it can
+  // unmount this Tokenizer.
+  useEffect(() => {
+    if (sheetOpenedAtMount == null || isSheetOpen || !isSheetPresented) {
+      return;
+    }
+    const view =
+      sheetOpenedAtMount.finalFocusRef.current?.ownerDocument.defaultView;
+    if (view == null) {
+      return;
+    }
+    const unsubscribe = subscribeInput(view, 'focusin', () => {
+      unsubscribe();
+      setIsSheetPresented(false);
+      sheetOpenedAtMount.onClose();
+    });
+    return unsubscribe;
+  }, [sheetOpenedAtMount, isSheetOpen, isSheetPresented]);
+  // A disabled field keeps its sheet shut, so a Tokenizer disabled at mount
+  // that was asked to open its sheet tells its owner at once, and focus stays
+  // where it is. The ref keeps StrictMode's replay from telling it twice.
+  const hasToldOwnerRef = useRef(false);
+  useEffect(() => {
+    if (
+      sheetOpenedAtMount != null &&
+      !isSheetPresented &&
+      !hasToldOwnerRef.current
+    ) {
+      hasToldOwnerRef.current = true;
+      sheetOpenedAtMount.onClose();
+    }
+    // eslint-disable-next-line @eslint-react/exhaustive-deps -- decided once, at mount
+  }, []);
   // A field that becomes disabled cannot keep its sheet open, and must not
   // reopen it when re-enabled (`component:Tokenizer` FR17). Adjusted in the
   // render that sees the change, not an effect, so no frame shows both.
@@ -2059,71 +2111,75 @@ export function Tokenizer<T extends SearchableItem>({
           <TrailingKeyDownContext value={onKeyDown}>
             <CommittedChoicesKeyContext value={committedChoices}>
               <BaseTypeaheadFocusContext value={baseTypeaheadFocus}>
-                <BaseTypeahead
-                  {...rest}
-                  ref={useMergedRefs(
-                    inputRef,
-                    // The ref type admits the sheet's trigger too; in this
-                    // presentation it receives the input.
-                    ref as React.Ref<HTMLInputElement> | undefined,
-                    handOffFocusRef,
-                  )}
-                  searchSource={isAtMax ? emptySource : filteredSource}
-                  value={null}
-                  onChange={handleAdd}
-                  renderItem={renderItem}
-                  // A space keeps :placeholder-shown available as the CSS-only empty
-                  // query signal without painting placeholder text beside tokens.
-                  placeholder={value.length === 0 ? placeholder : ' '}
-                  hasEntriesOnFocus={isAtMax ? false : hasEntriesOnFocus}
-                  maxMenuItems={maxMenuItems}
-                  menuWidth={menuWidth}
-                  minQueryLength={minQueryLength}
-                  emptySearchText={emptySearchText}
-                  isDisabled={isDisabled}
-                  // A disabled field keeps its tab stop (spec:AST-085 FR1). In
-                  // unfocusedLayer mode the placeholder is that stop.
-                  isFocusableDisabled={isDisabled}
-                  hasAutoFocus={hasAutoFocus}
-                  inputId={inputId}
-                  ariaLabelledBy={inputLabelledBy}
-                  ariaDescribedBy={
-                    [ariaDescribedByProp, ariaDescribedBy]
-                      .filter(Boolean)
-                      .join(' ') || undefined
-                  }
-                  onChangeQuery={onChangeQuery}
-                  // The resolved required state reaches the combobox, also when a
-                  // FormLayout default hides the visible marker (component:FormLayout
-                  // FR5, AR2).
-                  aria-required={isEffectivelyRequired || rest['aria-required']}
-                  // An error status is exposed on the combobox as on every other field
-                  // (WCAG 4.1.2; spec:AST-020 FR9). Without one, a caller's own
-                  // aria-required / aria-invalid still applies.
-                  aria-invalid={
-                    localStatus?.type === 'error' || rest['aria-invalid']
-                  }
-                  __queryEntries={createEntries}
-                  debounceMs={debounceMs}
-                  onKeyDown={handleKeyDown}
-                  anchorRef={wrapperRef}
-                  menu={menu}
-                  onOpenChange={onOpenChange}
-                  handleRef={baseHandleRef}
-                  size={size}
-                  inputXStyle={[
-                    isAtMax || isTruncated
-                      ? styles.inputAtMax
-                      : value.length > 0
-                        ? compactInputStyle
-                        : undefined,
-                    // With tokens, wrapperWithTokens reserves the lane for every row.
-                    // This rule is only for an empty Tokenizer; it still resolves to
-                    // zero until the lane publishes a width.
-                    !(isAtMax || isTruncated || value.length > 0) &&
-                      laneReserve,
-                  ]}
-                />
+                <OpeningQueryContext value={inlineOpeningQuery}>
+                  <BaseTypeahead
+                    {...rest}
+                    ref={useMergedRefs(
+                      inputRef,
+                      // The ref type admits the sheet's trigger too; in this
+                      // presentation it receives the input.
+                      ref as React.Ref<HTMLInputElement> | undefined,
+                      handOffFocusRef,
+                    )}
+                    searchSource={isAtMax ? emptySource : filteredSource}
+                    value={null}
+                    onChange={handleAdd}
+                    renderItem={renderItem}
+                    // A space keeps :placeholder-shown available as the CSS-only empty
+                    // query signal without painting placeholder text beside tokens.
+                    placeholder={value.length === 0 ? placeholder : ' '}
+                    hasEntriesOnFocus={isAtMax ? false : hasEntriesOnFocus}
+                    maxMenuItems={maxMenuItems}
+                    menuWidth={menuWidth}
+                    minQueryLength={minQueryLength}
+                    emptySearchText={emptySearchText}
+                    isDisabled={isDisabled}
+                    // A disabled field keeps its tab stop (spec:AST-085 FR1). In
+                    // unfocusedLayer mode the placeholder is that stop.
+                    isFocusableDisabled={isDisabled}
+                    hasAutoFocus={hasAutoFocus}
+                    inputId={inputId}
+                    ariaLabelledBy={inputLabelledBy}
+                    ariaDescribedBy={
+                      [ariaDescribedByProp, ariaDescribedBy]
+                        .filter(Boolean)
+                        .join(' ') || undefined
+                    }
+                    onChangeQuery={onChangeQuery}
+                    // The resolved required state reaches the combobox, also when a
+                    // FormLayout default hides the visible marker (component:FormLayout
+                    // FR5, AR2).
+                    aria-required={
+                      isEffectivelyRequired || rest['aria-required']
+                    }
+                    // An error status is exposed on the combobox as on every other field
+                    // (WCAG 4.1.2; spec:AST-020 FR9). Without one, a caller's own
+                    // aria-required / aria-invalid still applies.
+                    aria-invalid={
+                      localStatus?.type === 'error' || rest['aria-invalid']
+                    }
+                    __queryEntries={createEntries}
+                    debounceMs={debounceMs}
+                    onKeyDown={handleKeyDown}
+                    anchorRef={wrapperRef}
+                    menu={menu}
+                    onOpenChange={onOpenChange}
+                    handleRef={baseHandleRef}
+                    size={size}
+                    inputXStyle={[
+                      isAtMax || isTruncated
+                        ? styles.inputAtMax
+                        : value.length > 0
+                          ? compactInputStyle
+                          : undefined,
+                      // With tokens, wrapperWithTokens reserves the lane for every row.
+                      // This rule is only for an empty Tokenizer; it still resolves to
+                      // zero until the lane publishes a width.
+                      !(isAtMax || isTruncated || value.length > 0) &&
+                        laneReserve,
+                    ]}
+                  />
+                </OpeningQueryContext>
               </BaseTypeaheadFocusContext>
             </CommittedChoicesKeyContext>
           </TrailingKeyDownContext>
@@ -2247,6 +2303,30 @@ export function Tokenizer<T extends SearchableItem>({
     onBlur?.(event);
   };
 
+  // Mounted from the press until the sheet's exit has completed and focus is
+  // back on the trigger (`isSheetPresented`), or on the owner's element for a
+  // sheet opened at mount.
+  const sheetHost = (isSheetOpen || isSheetPresented) &&
+    (!isDisabled || keepsSheetWhileDisabled) && (
+      <TokenizerSheetHost
+        isOpen={isSheetOpen}
+        onOpenChange={setIsSheetOpen}
+        finalFocusRef={sheetOpenedAtMount?.finalFocusRef ?? triggerRef}
+        initialQuery={sheetInitialQuery}
+        label={label}
+        searchSource={searchSource}
+        value={value}
+        maxEntries={maxEntries}
+        hasCreate={hasCreate}
+        maxMenuItems={maxMenuItems ?? 10}
+        minQueryLength={minQueryLength ?? 1}
+        debounceMs={debounceMs ?? 150}
+        emptySearchText={emptySearchText}
+        onCommit={handleSheetCommit}
+        onChangeQuery={handleSheetQueryChange}
+      />
+    );
+
   let tokenizerContent: ReactNode;
   if (isSheetPresentation) {
     tokenizerContent = (
@@ -2331,6 +2411,7 @@ export function Tokenizer<T extends SearchableItem>({
                 }
                 setIsSheetPresented(true);
                 setSheetInitialQuery(sheetQueryRef.current);
+                setInlineOpeningQuery(null);
                 setIsSheetOpen(true);
               },
               // Typed for the input by the base props; here the control is the
@@ -2412,26 +2493,7 @@ export function Tokenizer<T extends SearchableItem>({
             focus is back on the trigger (`isSheetPresented`): at rest the
             field renders its trigger alone — no closed dialog, rows, search
             field or confirmation in the DOM (INV7). */}
-        {(isSheetOpen || isSheetPresented) &&
-          (!isDisabled || keepsSheetWhileDisabled) && (
-            <TokenizerSheetHost
-              isOpen={isSheetOpen}
-              onOpenChange={setIsSheetOpen}
-              finalFocusRef={triggerRef}
-              initialQuery={sheetInitialQuery}
-              label={label}
-              searchSource={searchSource}
-              value={value}
-              maxEntries={maxEntries}
-              hasCreate={hasCreate}
-              maxMenuItems={maxMenuItems ?? 10}
-              minQueryLength={minQueryLength ?? 1}
-              debounceMs={debounceMs ?? 150}
-              emptySearchText={emptySearchText}
-              onCommit={handleSheetCommit}
-              onChangeQuery={handleSheetQueryChange}
-            />
-          )}
+        {sheetHost}
       </>
     );
   } else if (isLayerMode) {
@@ -2521,6 +2583,10 @@ export function Tokenizer<T extends SearchableItem>({
     );
   } else {
     tokenizerContent = wrapperContent;
+  }
+
+  if (sheetOpenedAtMount != null) {
+    return <>{sheetHost}</>;
   }
 
   // Inside an InputGroup the group owns the label, description, and status
