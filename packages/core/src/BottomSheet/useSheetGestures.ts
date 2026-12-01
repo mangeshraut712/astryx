@@ -5,8 +5,9 @@
 /**
  * @file useSheetGestures.ts
  * @input React hooks
- * @output useSheetGestures hook, its option/result types, and the height and
- *   end-inset formats a host renders for the layout split
+ * @output useSheetGestures hook, its option/result types, the release a
+ *   swipe's close request carries, and the height and end-inset formats a
+ *   host renders for the layout split
  * @position Internal to BottomSheet; not exported from the core entry point.
  *   A dismiss edge and detents on a bottom-anchored surface are sheet
  *   concepts, so this is not a general primitive.
@@ -48,6 +49,12 @@
 // 1.4.4). The surfaces declare `pinch-zoom` in `touch-action`, and a second
 // finger ends any drag (yieldToPinch). There is no module-scope DOM access,
 // so the hook is SSR-safe. Reduced motion skips the settle transition.
+//
+// A host whose owner refuses a close and answers it with a dialog asks the
+// sheet to wait at its peek (waitAtPeek) until the dialog closes
+// (returnFromPeek). The wait is the animator's `translate` on top of the
+// settled transform, so the detent the sheet left stays its resting place,
+// and the animator's Reduce Motion plan replaces the travel.
 
 import {
   useCallback,
@@ -67,14 +74,17 @@ import {
 import {useCommittedRef} from '../hooks/useCommittedRef';
 import {TAP_WOBBLE} from '../gestures/tapWobble';
 import {VelocityTracker} from '../gestures/VelocityTracker';
+import {animatorFor, type SpringTransition} from '../motion/animator';
 import {resolveSnapPoint} from '../motion/resolveSnapPoint';
 import {rubberBand} from '../motion/rubberBand';
 import {scroll} from '../motion/uikit/scroll';
 import {sheet} from '../motion/uikit/sheet';
+import {springs} from '../motion/uikit/springs';
 import {touchActionAllowsPan} from '../utils/scrollView';
 import {
   computeDetentOffsets,
   peekOffsetFor,
+  refusalWaitOffset,
   resolveSettleOffset,
   scrimOpacityForOffset,
 } from './snapOffsets';
@@ -101,6 +111,9 @@ const PROJECTION_MIN_TRAVEL = 48; // px traveled during the gesture
 // On a slow drag below the shortest detent, dismiss once dragged past it by
 // more than this fraction of that detent's height; otherwise snap back to it.
 const DISMISS_OVERSHOOT_RATIO = 0.4;
+// How many frames a Reduce Motion cross-fade of a wait's move may take to
+// retire after it finishes, before the panel's opacity transition comes back.
+const MAX_FADE_RETIRE_FRAMES = 10;
 // Within this many px of a detent, the live drag is magnetically eased toward
 // it so it "clicks" into place instead of hovering just off the mark.
 const MAGNET_RANGE = 40;
@@ -400,8 +413,11 @@ export interface UseSheetGesturesOptions {
    * @default 0
    */
   offscreenBlockEndInset?: number;
-  /** Called on a swipe-to-close (fast downward flick, or drag past the floor). */
-  onDismiss: () => void;
+  /**
+   * Called on a swipe-to-close (fast downward flick, or drag past the floor),
+   * with the release that asked to close.
+   */
+  onDismiss: (release: SheetRelease) => void;
   /**
    * Resolver for candidate visible detent heights in px below the fully open
    * visible height. Called at the start of each drag, and again whenever the
@@ -434,6 +450,21 @@ export interface UseSheetGesturesOptions {
    * @default false
    */
   hasFixedHeight?: boolean;
+  /**
+   * The height of the band that holds the grabber, px: the least of the
+   * sheet a wait at the peek keeps in view.
+   */
+  measureGrabberBand?: () => number;
+}
+
+/** The release of a swipe that asked to close the sheet. */
+export interface SheetRelease {
+  /** Where the finger let go, px below the tallest detent. */
+  readonly offset: number;
+  /** The release velocity, px/s, positive toward closed. */
+  readonly velocity: number;
+  /** Whether a finger made the swipe, not a mouse or a pen. */
+  readonly isTouch: boolean;
 }
 
 /** A drag's close: the distance left to the closed position and the speed. */
@@ -549,6 +580,18 @@ export interface UseSheetGesturesResult {
    * and at the peek, which keep the sheet's full height (see peekOffsetFor).
    */
   settledLayoutOffset: number;
+  /**
+   * Moves the sheet down to the place it waits at while its owner's dialog
+   * answers a close the owner refused: its peek detent, or a quarter of its
+   * fully open visible height in view, never less than the grabber's band.
+   * After a swipe the move continues the release, from where the finger let
+   * go and at its velocity; with no release it starts from rest.
+   */
+  waitAtPeek: (release: SheetRelease | null) => void;
+  /** Returns a waiting sheet to the detent it left, from rest. */
+  returnFromPeek: () => void;
+  /** Ends a wait without motion, for a sheet that is no longer presented. */
+  clearPeekWait: () => void;
 }
 
 /**
@@ -581,6 +624,7 @@ export function useSheetGestures({
   onTravelStart,
   onScrimOpacity,
   hasFixedHeight = false,
+  measureGrabberBand,
 }: UseSheetGesturesOptions): UseSheetGesturesResult {
   const [dragOffset, setDragOffset] = useState(0);
   const [settledOffset, setSettledOffset] = useState(0);
@@ -745,6 +789,7 @@ export function useSheetGestures({
   const onSnapRef = useRef(onSnap);
   const onScrimOpacityRef = useRef(onScrimOpacity);
   const hasFixedHeightRef = useRef(hasFixedHeight);
+  const measureGrabberBandRef = useCommittedRef(measureGrabberBand);
   useEffect(() => {
     onDismissRef.current = onDismiss;
     canDismissRef.current = canDismiss;
@@ -1065,6 +1110,173 @@ export function useSheetGestures({
     reanchorToSettledDetent();
   }, [reanchorToSettledDetent, snapHeights, offscreenBlockEndInset]);
 
+  // The wait under a refused close's dialog: the distance below the settled
+  // detent the sheet waits at, and the element the animator moves. Null while
+  // the sheet does not wait.
+  const peekWaitRef = useRef<{distance: number; element: HTMLElement} | null>(
+    null,
+  );
+  const peekWaitDistance = useCallback((): number => {
+    const height = measureHeight();
+    if (height <= 0) {
+      return 0;
+    }
+    const {peekOffset} = resolveDetents(height);
+    const waitOffset = refusalWaitOffset(
+      peekOffset,
+      visibleHeightForOffset(height, 0, offscreenBlockEndInsetRef.current),
+      measureGrabberBandRef.current?.() ?? 0,
+    );
+    return Math.max(0, waitOffset - activeOffsetRef.current);
+  }, [measureGrabberBandRef, measureHeight, resolveDetents]);
+  // While the animator cross-fades a wait's move under Reduce Motion, the
+  // panel's own CSS opacity transition is off. Otherwise WebKit runs that
+  // transition again when the fade ends, from the value the fade wrote.
+  const opacityHoldRef = useRef<{
+    element: HTMLElement;
+    transitionProperty: string;
+    fades: number;
+  } | null>(null);
+  const holdOpacityTransition = useCallback(
+    (element: HTMLElement, finished: Promise<boolean>) => {
+      let hold = opacityHoldRef.current;
+      if (hold == null) {
+        hold = {
+          element,
+          transitionProperty: element.style.transitionProperty,
+          fades: 0,
+        };
+        opacityHoldRef.current = hold;
+        element.style.transitionProperty = 'transform';
+      }
+      const current = hold;
+      current.fades += 1;
+      void finished.then(() => {
+        current.fades -= 1;
+        // The animator retires a finished fade on a later frame and clears
+        // the opacity it wrote then. The transition comes back only after
+        // that write has been styled, so it starts nothing.
+        let frames = 0;
+        const release = () => {
+          if (current.fades > 0 || opacityHoldRef.current !== current) {
+            return;
+          }
+          if (
+            current.element.style.opacity !== '' &&
+            frames < MAX_FADE_RETIRE_FRAMES
+          ) {
+            frames += 1;
+            requestAnimationFrame(release);
+            return;
+          }
+          opacityHoldRef.current = null;
+          void getComputedStyle(current.element).opacity;
+          current.element.style.transitionProperty = current.transitionProperty;
+        };
+        release();
+      });
+    },
+    [],
+  );
+  const playWaitMove = useCallback(
+    (
+      element: HTMLElement,
+      y: number,
+      transition: SpringTransition,
+      options?: {touchRelease: boolean},
+    ) => {
+      const animator = animatorFor(element);
+      const isCrossFade = animator.reducedMotion(options) === 'crossfade';
+      const handle =
+        options == null
+          ? animator.animate({y}, transition)
+          : animator.animate({y}, transition, options);
+      if (isCrossFade) {
+        holdOpacityTransition(element, handle.finished);
+      }
+    },
+    [holdOpacityTransition],
+  );
+  const waitAtPeek = useCallback(
+    (release: SheetRelease | null) => {
+      const element = sheetElRef.current;
+      if (element == null || dragStateRef.current != null) {
+        return;
+      }
+      const distance = peekWaitDistance();
+      peekWaitRef.current = {distance, element};
+      if (release == null) {
+        playWaitMove(element, distance, {spring: springs.sheetDetent});
+        return;
+      }
+      // The refusal's commit sent the sheet back toward its detent from where
+      // the finger let go, in the same task. The wait continues the release
+      // from there instead, so that return never shows.
+      for (const animation of element.getAnimations?.() ?? []) {
+        if ((animation as CSSTransition).transitionProperty === 'transform') {
+          animation.cancel();
+        }
+      }
+      animatorFor(element).set({y: release.offset - activeOffsetRef.current});
+      playWaitMove(
+        element,
+        distance,
+        {
+          spring:
+            Math.abs(release.velocity) >= sheet.release.fastSpeed
+              ? springs.sheetReleaseFast
+              : springs.sheetDetent,
+          velocity: {y: release.velocity},
+        },
+        {touchRelease: release.isTouch},
+      );
+    },
+    [peekWaitDistance, playWaitMove],
+  );
+  const returnFromPeek = useCallback(() => {
+    const wait = peekWaitRef.current;
+    if (wait == null) {
+      return;
+    }
+    peekWaitRef.current = null;
+    playWaitMove(wait.element, 0, {spring: springs.sheetDetent});
+  }, [playWaitMove]);
+  const clearPeekWait = useCallback(() => {
+    const wait = peekWaitRef.current;
+    if (wait == null) {
+      return;
+    }
+    peekWaitRef.current = null;
+    animatorFor(wait.element).set({y: 0});
+  }, []);
+  // Syncs the wait with the sheet's geometry: a resize, a rotation or new
+  // snap points move the peek, and the sheet takes the new place at once.
+  useLayoutEffect(() => {
+    const wait = peekWaitRef.current;
+    if (wait == null) {
+      return;
+    }
+    const distance = peekWaitDistance();
+    if (Math.abs(distance - wait.distance) <= 0.5) {
+      return;
+    }
+    wait.distance = distance;
+    animatorFor(wait.element).set({y: distance});
+  }, [
+    peekWaitDistance,
+    sheetHeight,
+    settledOffset,
+    snapHeights,
+    offscreenBlockEndInset,
+  ]);
+  // Syncs the animator's wait offset with `isOpen`: a sheet that opens again
+  // during its exit from the peek returns from it.
+  useEffect(() => {
+    if (isOpen) {
+      returnFromPeek();
+    }
+  }, [isOpen, returnFromPeek]);
+
   // The one write a finger sample costs: the sheet's compositor transform,
   // on the element, with no render between the input and the paint. The
   // value matches what the host renders at rest (offset less the layout
@@ -1257,7 +1469,7 @@ export function useSheetGestures({
           peekOffset,
         );
         setTouchDragDismissal({isTouch, pending: true, exit});
-        onDismissRef.current();
+        onDismissRef.current({offset, velocity: velocity * 1000, isTouch});
       };
       if (isTouch) {
         // A touch release takes UIKit's sheet values, with closed counted as
@@ -2131,5 +2343,8 @@ export function useSheetGestures({
     settlingLayoutOffset,
     settledLayoutOffset,
     completeScrollAreaSettle,
+    waitAtPeek,
+    returnFromPeek,
+    clearPeekWait,
   };
 }

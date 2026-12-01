@@ -12,13 +12,42 @@
 import {describe, it, expect, vi, beforeEach, afterEach} from 'vitest';
 import {act, renderHook} from '@testing-library/react';
 import {useState} from 'react';
+import type * as AnimatorModule from '../motion/animator';
 import {rubberBand} from '../motion/rubberBand';
+import {springs} from '../motion/uikit/springs';
 import {
   leavesNoPan,
   isInsideNestedLayer,
   useSheetGestures,
+  type SheetRelease,
   type UseSheetGesturesOptions,
 } from './useSheetGestures';
+
+// What the hook asks the shared animator for, in order. The calls still run
+// on the real animator, which jsdom (no Web Animations) lands at once.
+const animatorCalls = vi.hoisted(
+  () => [] as {method: 'animate' | 'set'; args: unknown[]}[],
+);
+vi.mock('../motion/animator', async importOriginal => {
+  const actual = await importOriginal<typeof AnimatorModule>();
+  return {
+    ...actual,
+    animatorFor: (element: HTMLElement) => {
+      const animator = actual.animatorFor(element);
+      return {
+        ...animator,
+        animate: (...args: Parameters<typeof animator.animate>) => {
+          animatorCalls.push({method: 'animate', args});
+          return animator.animate(...args);
+        },
+        set: (...args: Parameters<typeof animator.set>) => {
+          animatorCalls.push({method: 'set', args});
+          return animator.set(...args);
+        },
+      };
+    },
+  };
+});
 
 const SHEET_HEIGHT = 400;
 // A touch device's reserve below the screen, deeper than the whole band over
@@ -1272,6 +1301,217 @@ describe('useSheetGestures', () => {
       // The host's exit owns the scrim from here, so the hook writes nothing
       // more.
       expect(onScrimOpacity.mock.lastCall?.[0]).toBe(thinned);
+    });
+  });
+
+  describe('the wait at the peek under a refused dismissal', () => {
+    // A host whose owner refuses a close and opens a dialog in answer asks the
+    // sheet to wait at its peek (BottomSheet FR21-FR23). The wait rides on the
+    // animator's translate, below the settled detent the sheet left.
+    beforeEach(() => {
+      animatorCalls.length = 0;
+    });
+
+    /** The animator's translate y on `target`, px. */
+    function waitY(target: HTMLElement): number {
+      const match = /^-?[\d.]+px (-?[\d.]+)px$/.exec(target.style.translate);
+      return match == null ? 0 : Number(match[1]);
+    }
+
+    /**
+     * A mouse swipe down 330 px, still moving when it lets go, that the host
+     * refuses: the release `onDismiss` received.
+     */
+    function refusedSwipe(
+      hook: Hook,
+      onDismiss: ReturnType<typeof vi.fn>,
+      t: HTMLElement,
+    ): SheetRelease {
+      down(hook, 0, 0, t);
+      move(hook, 165, 100, t);
+      move(hook, 330, 200, t);
+      up(hook, 330, 210, t);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      return onDismiss.mock.calls[0][0] as SheetRelease;
+    }
+
+    it('hands the release that asked to close to onDismiss', () => {
+      const {hook, onDismiss} = setup({snapHeights: () => [200]});
+      const release = refusedSwipe(hook, onDismiss, makeTarget());
+      expect(release.offset).toBe(330);
+      // 165 px in the last 100 ms, toward closed.
+      expect(release.velocity).toBeGreaterThan(1000);
+      expect(release.isTouch).toBe(false);
+    });
+
+    it('waits at the peek detent, continuing the release', () => {
+      // Sheet 400, stops at 300 and a 60px sliver: offsets [0, 100, 340], and
+      // the sliver is the peek.
+      const {hook, onDismiss} = setup({snapHeights: () => [60, 300]});
+      const t = makeTarget();
+      // A slow drag past the dismiss line (364 px), held still, then lifted.
+      down(hook, 0, 0, t);
+      move(hook, 195, 400, t);
+      move(hook, 390, 900, t);
+      up(hook, 390, 1400, t);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      const release = onDismiss.mock.calls[0][0] as SheetRelease;
+      expect(release).toEqual({offset: 390, velocity: 0, isTouch: false});
+      // The refusal sent the sheet back to its detent, fully open.
+      expect(hook.result.current.settledOffset).toBe(0);
+      act(() => hook.result.current.waitAtPeek(release));
+      expect(animatorCalls).toEqual([
+        // From where the finger let go...
+        {method: 'set', args: [{y: 390}]},
+        // ...back up to the peek, at the release's velocity: under the
+        // fast-release speed the settle is critically damped.
+        {
+          method: 'animate',
+          args: [
+            {y: 340},
+            {spring: springs.sheetDetent, velocity: {y: 0}},
+            {touchRelease: false},
+          ],
+        },
+      ]);
+      expect(waitY(t)).toBe(340);
+      // The detent the sheet left stays its resting place.
+      expect(hook.result.current.settledOffset).toBe(0);
+    });
+
+    it('keeps a quarter of the sheet in view with no peek detent, moving from rest', () => {
+      // No snap points: visible 400, so the wait shows 100 px.
+      const {hook} = setup();
+      const t = makeTarget();
+      act(() => hook.result.current.sheetRef(t));
+      act(() => hook.result.current.waitAtPeek(null));
+      expect(animatorCalls).toEqual([
+        {method: 'animate', args: [{y: 300}, {spring: springs.sheetDetent}]},
+      ]);
+      expect(waitY(t)).toBe(300);
+    });
+
+    it('treats a working-height shortest stop as no peek, below the detent it left', () => {
+      // Stops at full and at half: the half stop is a working height, so the
+      // wait keeps a quarter in view, 300 px below full.
+      const {hook} = setup({snapHeights: () => [200]});
+      const t = makeTarget();
+      down(hook, 0, 0, t);
+      move(hook, 100, 400, t);
+      move(hook, 200, 900, t);
+      up(hook, 200, 1400, t);
+      expect(hook.result.current.settledOffset).toBe(200);
+      act(() => hook.result.current.waitAtPeek(null));
+      // 300 below full is 100 below the half detent.
+      expect(waitY(t)).toBe(100);
+    });
+
+    it('never keeps less than the grabber band in view', () => {
+      // A 64px sheet: a quarter is 16 px, under the 24px band.
+      const {hook} = setup({measureGrabberBand: () => 24});
+      const t = makeTarget();
+      t.getBoundingClientRect = () => ({height: 64}) as DOMRect;
+      act(() => hook.result.current.sheetRef(t));
+      act(() => hook.result.current.waitAtPeek(null));
+      expect(waitY(t)).toBe(40);
+    });
+
+    it("takes UIKit's fast settle and the touch release after a finger's flick", () => {
+      const {hook, onDismiss} = setup();
+      const t = makeTarget();
+      touchDown(hook, 0, 0, t);
+      move(hook, 20, 10, t);
+      move(hook, 40, 20, t);
+      act(() =>
+        hook.result.current.handleProps.onPointerUp({
+          ...pointerEvent(40, 30, t),
+          pointerType: 'touch',
+        } as unknown as React.PointerEvent),
+      );
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+      const release = onDismiss.mock.calls[0][0] as SheetRelease;
+      expect(release.isTouch).toBe(true);
+      expect(release.velocity).toBeGreaterThanOrEqual(1008);
+      act(() => hook.result.current.waitAtPeek(release));
+      expect(animatorCalls.at(-1)).toEqual({
+        method: 'animate',
+        args: [
+          {y: 300},
+          {spring: springs.sheetReleaseFast, velocity: {y: release.velocity}},
+          {touchRelease: true},
+        ],
+      });
+    });
+
+    it('returns to the detent it left from rest', () => {
+      const {hook} = setup();
+      const t = makeTarget();
+      act(() => hook.result.current.sheetRef(t));
+      act(() => hook.result.current.waitAtPeek(null));
+      act(() => hook.result.current.returnFromPeek());
+      expect(animatorCalls.at(-1)).toEqual({
+        method: 'animate',
+        args: [{y: 0}, {spring: springs.sheetDetent}],
+      });
+      expect(waitY(t)).toBe(0);
+      // A second return has nothing to return from.
+      animatorCalls.length = 0;
+      act(() => hook.result.current.returnFromPeek());
+      expect(animatorCalls).toEqual([]);
+    });
+
+    it('follows a change of the sheet geometry while it waits', () => {
+      const {hook} = setup({offscreenBlockEndInset: 0});
+      const t = makeTarget();
+      act(() => hook.result.current.sheetRef(t));
+      act(() => hook.result.current.waitAtPeek(null));
+      expect(waitY(t)).toBe(300);
+      // 40 px more of the sheet goes below the screen: 360 px visible, a
+      // quarter of it in view.
+      hook.rerender({
+        isOpen: true,
+        onDismiss: vi.fn(),
+        offscreenBlockEndInset: 40,
+      });
+      expect(animatorCalls.at(-1)).toEqual({method: 'set', args: [{y: 270}]});
+      expect(waitY(t)).toBe(270);
+    });
+
+    it("keeps the panel's opacity transition off while Reduce Motion cross-fades a move", async () => {
+      // A touch screen whose user asked for reduced motion: the move is the
+      // animator's opacity cross-fade, which the panel's own CSS opacity
+      // transition must not run again.
+      vi.stubGlobal(
+        'matchMedia',
+        vi.fn((query: string) => ({
+          matches: query.includes('reduce') || query.includes('coarse'),
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      );
+      const {hook} = setup();
+      const t = makeTarget();
+      t.style.transitionProperty = 'transform, opacity';
+      act(() => hook.result.current.sheetRef(t));
+      act(() => hook.result.current.waitAtPeek(null));
+      expect(t.style.transitionProperty).toBe('transform');
+      // The cross-fade ends within its 200 ms; the transition comes back.
+      await act(async () => {
+        await new Promise(resolve => setTimeout(resolve, 400));
+      });
+      expect(t.style.transitionProperty).toBe('transform, opacity');
+      expect(waitY(t)).toBe(300);
+    });
+
+    it('ends the wait without motion once the sheet is gone', () => {
+      const {hook} = setup();
+      const t = makeTarget();
+      act(() => hook.result.current.sheetRef(t));
+      act(() => hook.result.current.waitAtPeek(null));
+      act(() => hook.result.current.clearPeekWait());
+      expect(animatorCalls.at(-1)).toEqual({method: 'set', args: [{y: 0}]});
+      expect(waitY(t)).toBe(0);
     });
   });
 

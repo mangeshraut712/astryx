@@ -3,8 +3,8 @@
 /**
  * @file BottomSheet.stories.tsx
  * @input BottomSheet, content primitives, and controlled story state
- * @output BottomSheet examples plus keyboard delegation, nested-layer
- *   Escape, and exit-focus browser fixtures
+ * @output BottomSheet examples, including a discard confirmation, plus
+ *   keyboard delegation, nested-layer Escape, and exit-focus browser fixtures
  * @position Storybook coverage for BottomSheet presentation and interaction
  */
 
@@ -13,6 +13,7 @@ import * as stylex from '@stylexjs/stylex';
 import {expect, waitFor, within} from 'storybook/test';
 import {useState, type ComponentProps} from 'react';
 import {BottomSheet} from '@astryxdesign/core/BottomSheet';
+import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {useAnnounce} from '@astryxdesign/core/hooks';
 import {ScrollableArea} from '@astryxdesign/core/ScrollableArea';
@@ -394,6 +395,63 @@ export const FormPurpose: Story = {
               <Button label="Save changes" onClick={() => setIsOpen(false)} />
             </VStack>
           </Section>
+        </BottomSheet>
+      </>
+    );
+  },
+};
+
+/**
+ * A sheet that edits a draft asks before a dismissal discards it. Its owner
+ * keeps the sheet open and opens the confirmation in the same update, so the
+ * sheet waits low, at its peek, while the confirmation asks. Keep editing
+ * brings it back; Discard changes lets it leave from there.
+ */
+export const DiscardConfirmation: Story = {
+  name: 'Discard confirmation',
+  render: () => {
+    const [isOpen, setIsOpen] = useState(false);
+    const [note, setNote] = useState('');
+    const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+    const close = () => {
+      setIsOpen(false);
+      setNote('');
+    };
+    return (
+      <>
+        <Button label="Write a note" onClick={() => setIsOpen(true)} />
+        <BottomSheet
+          isOpen={isOpen}
+          onOpenChange={next => {
+            if (next) {
+              setIsOpen(true);
+            } else if (note === '') {
+              close();
+            } else {
+              setIsConfirmOpen(true);
+            }
+          }}
+          label="New note"
+          height="tall">
+          <Section padding={4}>
+            <VStack gap={4}>
+              <Heading level={3}>New note</Heading>
+              <TextArea label="Note" rows={4} value={note} onChange={setNote} />
+              <Button label="Save" variant="primary" onClick={close} />
+            </VStack>
+          </Section>
+          <AlertDialog
+            isOpen={isConfirmOpen}
+            onOpenChange={setIsConfirmOpen}
+            title="Discard changes?"
+            description="Your note hasn't been saved."
+            cancelLabel="Keep editing"
+            actionLabel="Discard changes"
+            onAction={() => {
+              setIsConfirmOpen(false);
+              close();
+            }}
+          />
         </BottomSheet>
       </>
     );

@@ -851,6 +851,23 @@ export function hasOpenModalOutside(element: Element): boolean {
   return openModalsOutside(element).length > 0;
 }
 
+/**
+ * Whether `element` is an open modal dialog that is not a sheet of this
+ * stack: a dialog an owner can open in answer to a sheet's dismissal it
+ * refused. A sheet opened in answer stacks on the sheet instead.
+ */
+export function isNonSheetModalDialog(element: Element): boolean {
+  if (element.localName !== 'dialog') {
+    return false;
+  }
+  const dialog = element as HTMLDialogElement;
+  return (
+    dialog.open &&
+    isModalHost(dialog) &&
+    !state.entries.some(entry => entry.getElement() === dialog)
+  );
+}
+
 /** The open modal dialogs that do not contain `element`; see above. */
 function openModalsOutside(element: Element): HTMLDialogElement[] {
   const blockers: HTMLDialogElement[] = [];

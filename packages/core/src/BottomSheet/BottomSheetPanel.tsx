@@ -80,7 +80,9 @@ import {
   sheetLayoutHeight,
   useSheetGestures,
   type SheetDragExit,
+  type SheetRelease,
 } from './useSheetGestures';
+import {useMergedRefs} from '../hooks/useMergedRefs';
 import {useReducesMotion} from '../privateAttributes/reducedMotion.stylex';
 import {reducedMotionTransform} from '../motion/reducedMotion.stylex';
 
@@ -570,6 +572,20 @@ const styles = stylex.create({
 export type BottomSheetPanelMotion =
   'entering' | 'aligning' | 'fading' | 'exiting';
 
+export type {SheetRelease};
+
+/**
+ * The wait a standalone host asks for while its owner's dialog answers a
+ * close the owner refused: the sheet moves down to its peek, and returns to
+ * the detent it left when the dialog closes.
+ */
+export interface BottomSheetPanelWait {
+  /** Moves the sheet to its peek; after a swipe, from that release. */
+  start: (release: SheetRelease | null) => void;
+  /** Returns the sheet to the detent it left. */
+  end: () => void;
+}
+
 export type BottomSheetPanelState =
   | {kind: 'hidden'}
   | {kind: 'open'; entering: boolean}
@@ -614,7 +630,8 @@ interface BottomSheetPanelProps extends BaseProps<HTMLDivElement> {
   isSwipeDismissAllowed?: boolean;
   /** Whether the host has locked page scrolling (a modal, scrim-backed sheet). */
   isPageScrollLocked?: boolean;
-  onDismiss: () => void;
+  /** Called on a swipe that asks to close, with its release. */
+  onDismiss: (release: SheetRelease) => void;
   onScrimOpacity: (opacity: number) => void;
   /**
    * The scrim's fade under a touch drag's close, or null once that close
@@ -626,9 +643,12 @@ interface BottomSheetPanelProps extends BaseProps<HTMLDivElement> {
   onElementChange?: (element: HTMLDivElement | null) => void;
   /**
    * A ref for the grab handle's element. The handle stays mounted with the
-   * panel and carries no other ref.
+   * panel. The panel's own measuring ref is merged with it, and the merge
+   * keeps the cleanup this ref returns.
    */
   handleRef?: Ref<HTMLDivElement>;
+  /** Receives the controls of the wait at the peek (BottomSheetPanelWait). */
+  waitRef?: Ref<BottomSheetPanelWait>;
   onMotionStart?: (motion: BottomSheetPanelMotion) => void;
   onMotionComplete?: (motion: BottomSheetPanelMotion) => void;
 }
@@ -808,11 +828,14 @@ export function BottomSheetPanel({
   onScrimFade,
   onElementChange,
   handleRef,
+  waitRef,
   onMotionStart,
   onMotionComplete,
   ...props
 }: BottomSheetPanelProps) {
   const elementRef = useRef<HTMLDivElement | null>(null);
+  const handleElementRef = useRef<HTMLDivElement | null>(null);
+  const handleComposedRef = useMergedRefs(handleElementRef, handleRef);
   const dismissKeyboardRef = useRef<
     ((focusTarget?: HTMLElement) => void) | null
   >(null);
@@ -926,6 +949,9 @@ export function BottomSheetPanel({
     settlingLayoutOffset,
     settledLayoutOffset,
     completeScrollAreaSettle,
+    waitAtPeek,
+    returnFromPeek,
+    clearPeekWait,
   } = useSheetGestures({
     isOpen: isInteractive,
     isOpenRequested: isOpenRequested ?? isInteractive,
@@ -939,7 +965,14 @@ export function BottomSheetPanel({
     },
     onScrimOpacity,
     hasFixedHeight: consumerHeight != null,
+    measureGrabberBand: () =>
+      handleElementRef.current?.getBoundingClientRect().height ?? 0,
   });
+  useImperativeHandle(
+    waitRef,
+    () => ({start: waitAtPeek, end: returnFromPeek}),
+    [returnFromPeek, waitAtPeek],
+  );
 
   const {getViewportProps, getContentProps} = useScrollableArea({
     // The previous overflow-y:auto also computed overflow-x:auto. Keep wide
@@ -970,6 +1003,9 @@ export function BottomSheetPanel({
       return;
     }
     isPresentedRef.current = isPresented;
+    if (!isPresented) {
+      clearPeekWait();
+    }
     sheetRef(isPresented ? elementRef.current : null);
     // A hidden sheet can stay mounted, so the exit's offset goes back to 0.
     const exited = dragExitElementRef.current;
@@ -977,7 +1013,7 @@ export function BottomSheetPanel({
       dragExitElementRef.current = null;
       animatorFor(exited).set({y: 0});
     }
-  }, [isPresented, sheetRef]);
+  }, [clearPeekWait, isPresented, sheetRef]);
   const keyboard = useMobileKeyboard(elementRef, {
     move: 'ride',
     inset: true,
@@ -1303,7 +1339,7 @@ export function BottomSheetPanel({
         },
       )}>
       <div
-        ref={handleRef}
+        ref={handleComposedRef}
         {...mergeProps(
           themeProps('bottom-sheet-handle'),
           stylex.props(styles.handleBar),

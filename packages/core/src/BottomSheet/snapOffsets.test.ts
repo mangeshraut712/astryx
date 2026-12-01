@@ -15,6 +15,7 @@ import {
   isValidSnapPoint,
   nearestOffset,
   peekOffsetFor,
+  refusalWaitOffset,
   resolveSettleOffset,
   resolveSnapPoints,
   scrimOpacityForOffset,
@@ -172,6 +173,39 @@ describe('peekOffsetFor', () => {
 
   it('has no peek without a measured sheet', () => {
     expect(peekOffsetFor([0, 600], 0)).toBeNull();
+  });
+});
+
+describe('refusalWaitOffset', () => {
+  // The grabber's band, `--spacing-6` in the default theme.
+  const GRABBER_BAND = 24;
+
+  it('waits at the peek detent when the sheet has one', () => {
+    // sheet 800 visible; a 96px peek, so its offset is 704.
+    expect(refusalWaitOffset(704, 800, GRABBER_BAND)).toBe(704);
+  });
+
+  it('waits at the height the caller gave a peek, however short', () => {
+    expect(refusalWaitOffset(790, 800, GRABBER_BAND)).toBe(790);
+  });
+
+  it('keeps a quarter of the fully open sheet in view without a peek detent', () => {
+    // A sheet with no snap points, or one whose shortest stop is a working
+    // height, shows 200 of its 800 px.
+    expect(refusalWaitOffset(null, 800, GRABBER_BAND)).toBe(600);
+  });
+
+  it('never keeps less than the grabber band in view', () => {
+    // A 64px hug sheet: a quarter is 16 px, under the 24px band.
+    expect(refusalWaitOffset(null, 64, GRABBER_BAND)).toBe(40);
+  });
+
+  it('does not move a sheet shorter than the grabber band', () => {
+    expect(refusalWaitOffset(null, 20, GRABBER_BAND)).toBe(0);
+  });
+
+  it('does not move an unmeasured sheet', () => {
+    expect(refusalWaitOffset(null, 0, GRABBER_BAND)).toBe(0);
   });
 });
 

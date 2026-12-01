@@ -49,6 +49,12 @@
 // Non-modal sheets (`hasScrim={false}`) are manual popovers. They never
 // stack, but they replace each other. Each open modal sheet is an outlet for
 // toasts (Layer/modalOutlet.ts), in stack order.
+//
+// A close the sheet asks for (a swipe, Escape, a scrim press, a platform
+// close request) goes to the owner through `onOpenChange`. An owner that
+// refuses it and, in the same update, opens a modal dialog of the shared
+// dismissal stack, such as a discard confirmation, makes the sheet wait at
+// its peek until that dialog closes (BottomSheetPanel's wait).
 
 import {
   use,
@@ -83,6 +89,11 @@ import {LayerDepthProvider} from '../Layer/LayerDepthContext';
 import {ModalAnnounceProvider} from '../hooks/ModalAnnounceProvider';
 import {useModalOutlet} from '../Layer/modalOutlet';
 import {useLayerDismissal} from '../Layer/useLayerDismissal';
+import {observeMutations} from '../utils/sharedMutationObserver';
+import {
+  layerContainersOpenedAbove,
+  layerRegistrationMark,
+} from '../Layer/layerStack';
 import {useFocusRegionContainment} from '../hooks/useFocusTrap';
 import {
   prepareFocusRepairOnRemoval,
@@ -93,7 +104,9 @@ import {
   BottomSheetPanel,
   type BottomSheetPanelMotion,
   type BottomSheetPanelState,
+  type BottomSheetPanelWait,
   type ScrimFade,
+  type SheetRelease,
 } from './BottomSheetPanel';
 import {BottomSheetEdgeTint} from './BottomSheetEdgeTint';
 import {
@@ -109,6 +122,7 @@ import {
   getBottomSheetBeneath,
   hideSheetHost,
   isClosingTogether,
+  isNonSheetModalDialog,
   isSheetHostPresented,
   presentStepModally,
   presentWithClearScrim,
@@ -327,6 +341,52 @@ function writeScrimFade(
   dialog.style.setProperty('--_sheet-scrim-easing', fade.easing);
 }
 
+/**
+ * A close the sheet asked its owner for, until the answer is read: the
+ * dismissal stack's registration mark when it asked, and the swipe's release
+ * when a swipe asked.
+ */
+interface DismissalRequest {
+  readonly mark: number;
+  readonly release: SheetRelease | null;
+}
+
+const DIALOG_CLOSE_MUTATIONS: MutationObserverInit = {
+  subtree: true,
+  childList: true,
+  attributes: true,
+  attributeFilter: ['open'],
+};
+
+/**
+ * Calls `onClose` once `dialog` closes or leaves its document. Returns a
+ * function that stops the watch. A dialog removed while open fires no
+ * `close` event, so the watch reads the dialog again whenever a dialog's
+ * `open` attribute or the document's nodes change.
+ */
+function watchDialogClose(
+  dialog: HTMLDialogElement,
+  onClose: () => void,
+): () => void {
+  let isWatching = true;
+  const stop = observeMutations(
+    dialog.ownerDocument,
+    DIALOG_CLOSE_MUTATIONS,
+    () => {
+      if (!isWatching || (dialog.isConnected && dialog.open)) {
+        return;
+      }
+      isWatching = false;
+      stop();
+      onClose();
+    },
+  );
+  return () => {
+    isWatching = false;
+    stop();
+  };
+}
+
 interface BottomSheetSharedProps extends BaseProps<HTMLDivElement> {
   /** Ref forwarded to the visual sheet panel <div>. */
   ref?: React.Ref<HTMLDivElement>;
@@ -541,18 +601,102 @@ function StandaloneBottomSheet({
           : {kind: 'open', entering: false}
         : {kind: 'hidden'};
 
+  // A close the sheet asks for goes to the owner as `onOpenChange(false)`.
+  // The owner can refuse it and, in the same update, open a modal dialog
+  // that asks, such as a discard confirmation. The sheet then waits at its
+  // peek until that dialog closes. The state makes the update that carries
+  // the request commit, also when the owner refuses with no update of its
+  // own, so the answer is read once that commit's effects have run.
+  const [dismissalRequest, setDismissalRequest] =
+    useState<DismissalRequest | null>(null);
+  const pendingDismissalRef = useRef<DismissalRequest | null>(null);
+  const panelWaitRef = useRef<BottomSheetPanelWait | null>(null);
+  const stopWatchingAnswerRef = useRef<(() => void) | null>(null);
+  const requestDismissal = useCallback(
+    (release: SheetRelease | null) => {
+      const request: DismissalRequest = {
+        mark: layerRegistrationMark(),
+        release,
+      };
+      pendingDismissalRef.current = request;
+      setDismissalRequest(request);
+      onOpenChange(false);
+    },
+    [onOpenChange],
+  );
   // Popover's sheet may turn Escape off on its own (bottomSheetEscape.ts).
   const isEscapeAllowed = use(BottomSheetEscapeContext);
   const dismissOnEscape = useCallback(() => {
     if (isOpen && purpose !== 'required' && isEscapeAllowed) {
-      onOpenChange(false);
+      requestDismissal(null);
     }
-  }, [isEscapeAllowed, isOpen, onOpenChange, purpose]);
+  }, [isEscapeAllowed, isOpen, purpose, requestDismissal]);
   const dismissOnLightInteraction = useCallback(() => {
     if (purpose === 'info') {
-      onOpenChange(false);
+      requestDismissal(null);
     }
-  }, [onOpenChange, purpose]);
+  }, [purpose, requestDismissal]);
+  const dismissOnSwipe = useCallback(
+    (release: SheetRelease) => {
+      if (purpose === 'info') {
+        requestDismissal(release);
+      }
+    },
+    [purpose, requestDismissal],
+  );
+  // Syncs the sheet with the shared dismissal stack after the update that
+  // carries a close request: the owner's answer is a modal dialog that joined
+  // the stack in that update. The dialog shows and registers in the update's
+  // passive effects, and some of them can run after this one, so the stack is
+  // read in a microtask, once they all have run and before the next frame. A
+  // dialog that opens in a later update, or a modal outside the stack, is not
+  // an answer: the sheet stays at its detent.
+  useEffect(() => {
+    if (dismissalRequest == null) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (pendingDismissalRef.current !== dismissalRequest) {
+        return;
+      }
+      pendingDismissalRef.current = null;
+      const dialog = dialogRef.current;
+      if (!isOpenRef.current || dialog == null) {
+        return;
+      }
+      const answer = layerContainersOpenedAbove(
+        dialog,
+        dismissalRequest.mark,
+      ).find(isNonSheetModalDialog);
+      if (answer == null) {
+        return;
+      }
+      panelWaitRef.current?.start(dismissalRequest.release);
+      stopWatchingAnswerRef.current?.();
+      stopWatchingAnswerRef.current = watchDialogClose(
+        answer as HTMLDialogElement,
+        () => {
+          stopWatchingAnswerRef.current = null;
+          // A sheet that closes with the dialog leaves from the peek.
+          if (isOpenRef.current) {
+            panelWaitRef.current?.end();
+          }
+        },
+      );
+    });
+  }, [dismissalRequest]);
+  // Syncs the watch on the answering dialog with `isOpen`. A sheet that
+  // closes while it waits leaves from the peek, and its wait ends with the
+  // exit, so the dialog's close no longer moves it.
+  useEffect(() => {
+    if (isOpen) {
+      return;
+    }
+    stopWatchingAnswerRef.current?.();
+    stopWatchingAnswerRef.current = null;
+  }, [isOpen]);
+  // Releases the watch on unmount.
+  useEffect(() => () => stopWatchingAnswerRef.current?.(), []);
   const handlePanelElementChange = useCallback(
     (element: HTMLDivElement | null) => {
       panelRef.current = element;
@@ -963,7 +1107,8 @@ function StandaloneBottomSheet({
         isSwipeDismissAllowed={purpose === 'info'}
         isPageScrollLocked={shouldPresent && hasScrim}
         xstyle={xstyle}
-        onDismiss={dismissOnLightInteraction}
+        onDismiss={dismissOnSwipe}
+        waitRef={panelWaitRef}
         onScrimOpacity={handleScrimOpacity}
         onScrimFade={handleScrimFade}
         onElementChange={handlePanelElementChange}

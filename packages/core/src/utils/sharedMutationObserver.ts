@@ -8,8 +8,9 @@
  * @output Exports observeMutations (one shared observer per set of options),
  *   observeContent, its text-and-children form, and flushMutations
  * @position Internal utility; consumed by useTruncation, hitArea, AppShell's
- *   main-overflow observer, ModalAnnounceProvider's presentation watch and
- *   CheckboxList's required group. The mutation counterpart of sharedResizeObserver:
+ *   main-overflow observer, ModalAnnounceProvider's presentation watch,
+ *   CheckboxList's required group and BottomSheet's watch on the dialog that
+ *   answers a refused dismissal. The mutation counterpart of sharedResizeObserver:
  *   one observer for every element observed with the same options, so a
  *   repeated cell, row or region does not create one observer per instance.
  */

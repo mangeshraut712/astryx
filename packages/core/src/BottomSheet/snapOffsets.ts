@@ -3,7 +3,8 @@
 /**
  * @file snapOffsets.ts
  * @input Pure geometry helpers — no React, no DOM.
- * @output Resolves snap points and converts them to translateY offsets.
+ * @output Resolves snap points, converts them to translateY offsets, and
+ *   places the wait under a refused dismissal's dialog.
  * @position Internal to BottomSheet; consumed by useSheetGestures and
  *   BottomSheetPanel, tested by snapOffsets.test.ts.
  *
@@ -180,6 +181,29 @@ export function peekOffsetFor(
   return heightAtShortest <= PEEK_MAX_HEIGHT_RATIO * visibleSheetHeight
     ? shortest
     : null;
+}
+
+/**
+ * The offset a sheet waits at while its owner's dialog answers a dismissal
+ * the owner refused. A sheet with a peek detent waits at that detent. Any
+ * other sheet keeps a quarter of its fully open visible height in view, the
+ * measure that makes a stop a peek, and never less than `grabberBand`, the
+ * band that holds its grabber. The wait never shows more of the sheet than
+ * the sheet has.
+ */
+export function refusalWaitOffset(
+  peekOffset: number | null,
+  visibleSheetHeight: number,
+  grabberBand: number,
+): number {
+  if (peekOffset != null) {
+    return peekOffset;
+  }
+  const shown = Math.min(
+    visibleSheetHeight,
+    Math.max(PEEK_MAX_HEIGHT_RATIO * visibleSheetHeight, grabberBand),
+  );
+  return Math.max(0, visibleSheetHeight - shown);
 }
 
 /**

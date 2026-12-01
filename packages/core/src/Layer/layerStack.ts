@@ -6,8 +6,9 @@
  * @file layerStack.ts
  * @input Uses the isImeKeyEvent predicate from utils/ime
  * @output Exports the shared layer dismissal stack: registration, top-most
- *   ordering, the Escape listener on each document that holds a layer, and its
- *   internal local-event dispatcher
+ *   ordering, the Escape listener on each document that holds a layer, its
+ *   internal local-event dispatcher, and which layers opened above another
+ *   since a registration mark
  * @position Internal to the Layer system; consumed by useLayerDismissal, which
  *   is what overlays actually call. Not exported from the package root.
  *
@@ -302,6 +303,50 @@ function topPresentEntry(doc: Document | null): DocumentEntry | null {
 export function isTopmostLayer(token: object): boolean {
   const entry = stack.entries.find(candidate => candidate.token === token);
   return entry != null && topPresentEntry(entry.ownerDocument) === entry;
+}
+
+/**
+ * A mark in the stack's registration order. A layer that starts an active
+ * cycle after this call registers at or past the mark; a layer already open
+ * keeps its place below it. Pass the mark to `layerContainersOpenedAbove`.
+ */
+export function layerRegistrationMark(): number {
+  return stack.nextSeq;
+}
+
+/**
+ * The containers of the present layers that started their active cycle at or
+ * past `mark` and rank above the layer whose container is `container`, in its
+ * document. Empty when no registered layer has that container. A sheet reads
+ * it to find the dialog its owner opened in answer to a dismissal.
+ */
+export function layerContainersOpenedAbove(
+  container: HTMLElement,
+  mark: number,
+): HTMLElement[] {
+  const below = stack.entries.find(
+    entry => entry.getContainer?.() === container,
+  );
+  if (below == null) {
+    return [];
+  }
+  const containers: HTMLElement[] = [];
+  for (const entry of stack.entries) {
+    if (
+      entry === below ||
+      entry.seq < mark ||
+      entry.ownerDocument !== below.ownerDocument ||
+      !isPresentEntry(entry) ||
+      compareEntries(entry, below) <= 0
+    ) {
+      continue;
+    }
+    const element = entry.getContainer?.() ?? null;
+    if (element != null) {
+      containers.push(element);
+    }
+  }
+  return containers;
 }
 
 /** The global document, or null where there is no DOM. */
